@@ -12,20 +12,41 @@ topped up from the Steam Workshop item pages (cached locally).
 Usage: python bellwright_mm.py [content_dir] [--smoke]
 """
 import ast
+import ctypes
+import glob
+import hashlib
 import html
 import json
 import os
+import posixpath
 import re
+import shutil
+import struct
 import sys
+import tempfile
 import textwrap
 import threading
 import time
 import urllib.parse
 import urllib.request
 import tkinter as tk
+from html.parser import HTMLParser
 from tkinter import ttk, messagebox
 
 APP_ID = "1812450"
+UTOC_MAGIC = b"-==--==--==--==-"
+ASSET_CACHE_VERSION = 1
+
+# Strict mode restores the original conflict rules (shared paths always clash,
+# including modkit boilerplate maps and identical-content overrides).
+STRICT_RULES = False
+
+# Assets every mod built with the modkit lists as modified even when it did
+# not touch the map; ignored in normal mode, counted again in strict mode.
+BOILERPLATE_ASSETS = frozenset((
+    "/Game/Mist/Maps/Dev/ThirdPersonExampleMap",
+    "/Game/Mist/Maps/Dev/ThirdPersonExampleMap_BuiltData",
+))
 
 
 def find_content_dir():
@@ -90,6 +111,38 @@ def desc_cache_path(dirpath):
 def support_dir():
     """All helper data files live next to the manager script."""
     return os.path.dirname(os.path.abspath(__file__))
+
+
+def asset_cache_path():
+    """UTOC-derived asset paths/hashes live under the manager, not Steam."""
+    return os.path.join(support_dir(), "cache", "utoc-assets.json")
+
+
+def load_asset_cache():
+    path = asset_cache_path()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if (isinstance(data, dict)
+                and data.get("version") == ASSET_CACHE_VERSION
+                and isinstance(data.get("games"), dict)):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"version": ASSET_CACHE_VERSION, "games": {}}
+
+
+def save_asset_cache(cache):
+    path = asset_cache_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(cache, fh, ensure_ascii=False, indent=1)
+            fh.write("\n")
+        os.replace(tmp, path)
+    except OSError:
+        pass
 
 
 def games_cache_path():
@@ -223,29 +276,49 @@ def save_desc_cache(dirpath, cache):
 
 def api_details(sid):
     """Official Steam Web API JSON for one item (anonymous POST)."""
+    return api_details_many([sid]).get(str(sid), {})
+
+
+def api_details_many(sids):
+    """Batch GetPublishedFileDetails (50 ids per request), keyed by sid."""
     url = ("https://api.steampowered.com/ISteamRemoteStorage/"
            "GetPublishedFileDetails/v1/")
-    data = urllib.parse.urlencode(
-        {"itemcount": 1, "publishedfileids[0]": sid}).encode()
-    req = urllib.request.Request(
-        url, data=data, headers={"Accept": "application/json",
-                                 "User-Agent": "Mozilla/5.0"})
-    for attempt in range(3):
-        try:
-            body = urllib.request.urlopen(req, timeout=12).read().decode(
-                "utf-8", "replace")
-            j = json.loads(body)
-            lst = j.get("response", {}).get("publishedfiledetails") or []
-            return lst[0] if lst else {}
-        except Exception:
-            time.sleep(1)
-    return {}
+    out = {}
+    ids = [str(s) for s in sids]
+    for start in range(0, len(ids), 50):
+        chunk = ids[start:start + 50]
+        form = [("itemcount", str(len(chunk)))]
+        form += [("publishedfileids[%d]" % i, s)
+                 for i, s in enumerate(chunk)]
+        data = urllib.parse.urlencode(form).encode()
+        for attempt in range(3):
+            try:
+                req = urllib.request.Request(
+                    url, data=data,
+                    headers={"Accept": "application/json",
+                             "User-Agent": "Mozilla/5.0"})
+                body = urllib.request.urlopen(req, timeout=20).read().decode(
+                    "utf-8", "replace")
+                j = json.loads(body)
+                for item in (j.get("response", {})
+                             .get("publishedfiledetails") or []):
+                    fid = str(item.get("publishedfileid") or "")
+                    if fid:
+                        out[fid] = item
+                break
+            except Exception:
+                time.sleep(1)
+        if start + 50 < len(ids):
+            time.sleep(0.2)
+    return out
 
 
 def clean_bb(text):
     """Flatten BBCode-ish markup the API puts in descriptions."""
-    text = re.sub(r"\[/?(?:b|i|u|h[12]|br|list|olist|li|url(?:=[^\]]*)?"
-                  r"|img(?:=[^\]]*)?|spoiler|table|trow|th|td)\]", " ", text)
+    text = re.sub(r"\[/?(?:b|i|u|h[12]|br|hr|list|olist|li|"
+                  r"url(?:=[^\]]*)?|img(?:=[^\]]*)?|spoiler|table|trow|th|td|"
+                  r"quote|code|pre|center|noparse|series|previewyoutube"
+                  r"(?:=[^\]]*)?)\]", " ", text)
     return " ".join(html.unescape(text).split())
 
 
@@ -266,6 +339,80 @@ def fetch_page(sid):
     return page
 
 
+class _HighlightParser(HTMLParser):
+    """Collect text inside Steam's <div id="highlightContent"> description,
+    handling nested <div> elements (the old single-regex scrape stopped at
+    the first nested div, truncating descriptions)."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.started = False
+        self.depth = 0
+        self.parts = []
+
+    def handle_starttag(self, tag, attrs):
+        if not self.started:
+            if tag == "div" and dict(attrs).get("id") == "highlightContent":
+                self.started = True
+                self.depth = 1
+            return
+        if tag == "div":
+            self.depth += 1
+        elif tag in ("br", "p"):
+            self.parts.append(" ")
+
+    def handle_endtag(self, tag):
+        if self.started:
+            if tag in ("div", "p"):
+                self.parts.append(" ")
+            if tag == "div":
+                self.depth -= 1
+                if self.depth <= 0:
+                    self.started = False
+
+    def handle_data(self, data):
+        if self.started:
+            self.parts.append(data)
+
+
+def page_desc(page):
+    at = page.find('id="highlightContent"')
+    if at < 0:
+        return ""
+    start = page.rfind("<div", 0, at)
+    if start < 0:
+        start = at
+    parser = _HighlightParser()
+    try:
+        parser.feed(page[start:])
+    except Exception:
+        pass
+    return " ".join("".join(parser.parts).split())
+
+
+def page_creator_name(page, cid=""):
+    name = ""
+    pats = []
+    if cid:
+        pats.append('href="[^"]*/(?:profiles|online)/%s[^"]*"[^>]*>'
+                    '([^<]{2,60})<' % re.escape(cid))
+    pats.append(
+        r'href="[^"]*/(?:id|profiles)/[^"]+"[^>]*>([^<]{2,60})<')
+    for pat in pats:
+        mm = re.search(pat, page)
+        if mm:
+            name = html.unescape(mm.group(1)).strip()
+            if name:
+                break
+    if not name:
+        mm = re.search(r'href="[^"]*/id/([^"/]+)"', page)
+        if mm:
+            name = mm.group(1).strip()
+    if name.endswith("'s Workshop"):
+        name = name[:-len("'s Workshop")]
+    return name
+
+
 def fetch_desc(sid, cid=""):
     """Description + last-update epoch from the Steam Web API JSON; creator
     name from the item page anchor matching the creator id (persona text,
@@ -277,28 +424,8 @@ def fetch_desc(sid, cid=""):
     page = fetch_page(sid) if cid or not desc else ""
     if page:
         if not desc:
-            m = re.search('id="highlightContent">(.+?)</div>', page, re.S)
-            if m:
-                text = re.sub(r"<[^>]+>", " ", m.group(1))
-                desc = " ".join(html.unescape(text).split())
-        pats = []
-        if cid:
-            pats.append('href="[^"]*/(?:profiles|online)/%s[^"]*"[^>]*>'
-                        '([^<]{2,60})<' % re.escape(cid))
-        pats.append(
-            r'href="[^"]*/(?:id|profiles)/[^"]+"[^>]*>([^<]{2,60})<')
-        for pat in pats:
-            mm = re.search(pat, page)
-            if mm:
-                name = html.unescape(mm.group(1)).strip()
-                if name:
-                    break
-        if not name:
-            mm = re.search(r'href="[^"]*/id/([^"/]+)"', page)
-            if mm:
-                name = mm.group(1).strip()
-        if name.endswith("'s Workshop"):
-            name = name[:-len("'s Workshop")]
+            desc = page_desc(page)
+        name = page_creator_name(page, cid)
     if not updated and page:
         epochs = re.findall(r"\b1[67]\d{8}\b", page)
         cutoff = int(time.time()) - 3 * 86400
@@ -308,25 +435,249 @@ def fetch_desc(sid, cid=""):
     return desc, name, updated
 
 
+def _read_fstring(buf, pos):
+    if pos + 4 > len(buf):
+        raise ValueError("short FString")
+    n = struct.unpack_from("<i", buf, pos)[0]
+    pos += 4
+    if n == 0:
+        return "", pos
+    if n > 0:
+        end = pos + n
+        if end > len(buf):
+            raise ValueError("short FString")
+        raw = buf[pos:end]
+        return raw.rstrip(b"\x00").decode("utf-8", "replace"), end
+    n = -n
+    end = pos + n * 2
+    if end > len(buf):
+        raise ValueError("short FString")
+    raw = buf[pos:end]
+    return raw.decode("utf-16-le", "replace").rstrip("\x00"), end
+
+
+def _parse_utoc_index(buf):
+    """Directory-index buffer -> (mount point, {relative path: chunk index})."""
+    pos = 0
+    mount, pos = _read_fstring(buf, pos)
+
+    def read_records(size, fmt):
+        nonlocal pos
+        if pos + 4 > len(buf):
+            raise ValueError("short array")
+        count = struct.unpack_from("<i", buf, pos)[0]
+        pos += 4
+        if count < 0 or pos + count * size > len(buf):
+            raise ValueError("bad array count")
+        out = [struct.unpack_from(fmt, buf, pos + i * size)
+               for i in range(count)]
+        pos += count * size
+        return out
+
+    dirs = read_records(16, "<4I")
+    files = read_records(12, "<3I")
+    if pos + 4 > len(buf):
+        raise ValueError("short string table")
+    scount = struct.unpack_from("<i", buf, pos)[0]
+    pos += 4
+    if scount < 0:
+        raise ValueError("bad string table")
+    strings = []
+    for _ in range(scount):
+        text, pos = _read_fstring(buf, pos)
+        strings.append(text)
+
+    def name_at(i):
+        if i == 0xFFFFFFFF:
+            return ""
+        if i >= len(strings):
+            raise ValueError("bad string index")
+        return strings[i]
+
+    out, seen_dirs, seen_files = {}, set(), set()
+
+    def walk(di, prefix):
+        if di >= len(dirs) or di in seen_dirs:
+            raise ValueError("bad directory entry")
+        seen_dirs.add(di)
+        name_i, child, sibling, first_file = dirs[di]
+        here = prefix + ("/" + name_at(name_i) if name_i != 0xFFFFFFFF
+                         else "")
+        fi = first_file
+        while fi != 0xFFFFFFFF:
+            if fi >= len(files) or fi in seen_files:
+                raise ValueError("bad file entry")
+            seen_files.add(fi)
+            fn_i, next_file, user_data = files[fi]
+            out[here + "/" + name_at(fn_i)] = user_data
+            fi = next_file
+        ci = child
+        while ci != 0xFFFFFFFF:
+            if ci >= len(dirs):
+                raise ValueError("bad child entry")
+            walk(ci, here)
+            ci = dirs[ci][2]
+
+    if dirs:
+        walk(0, "")
+    return mount, out
+
+
+def _utoc_game_path(mount, rel):
+    m = mount[9:] if mount.startswith("../../..") else mount
+    m = m.lstrip("/")
+    full = posixpath.normpath("/" + m + "/" + rel)
+    marker = "/Content/"
+    at = full.find(marker)
+    if at < 0:
+        return None
+    return "/Game/" + full[at + len(marker):]
+
+
+def utoc_asset_hashes(utoc_path):
+    """Map shipped asset path -> content hash from a UE IoStore .utoc.
+
+    Uses the directory index for the real packaged file list (deleted or
+    merely referenced modinfo assets never appear) and the per-chunk meta
+    hashes as content fingerprints, so the .ucas does not need hashing."""
+    with open(utoc_path, "rb") as fh:
+        toc = fh.read()
+    if len(toc) < 144 or toc[:16] != UTOC_MAGIC:
+        raise ValueError("not a UTOC")
+    version = toc[16]
+    header_size = struct.unpack_from("<I", toc, 20)[0]
+    entry_count = struct.unpack_from("<I", toc, 24)[0]
+    block_count = struct.unpack_from("<I", toc, 28)[0]
+    method_count = struct.unpack_from("<I", toc, 36)[0]
+    method_len = struct.unpack_from("<I", toc, 40)[0]
+    dir_size = struct.unpack_from("<I", toc, 48)[0]
+    flags = toc[80]
+    seeds = struct.unpack_from("<I", toc, 84)[0]
+    overflow = struct.unpack_from("<I", toc, 96)[0]
+    if header_size < 144 or header_size > len(toc):
+        raise ValueError("bad header size")
+    if flags & 2:
+        raise ValueError("encrypted container")
+    if not (flags & 8) or not dir_size:
+        raise ValueError("no directory index")
+    pos = header_size + 12 * entry_count + 10 * entry_count
+    if version >= 4:
+        pos += 4 * seeds
+    if version >= 5:
+        pos += 4 * overflow
+    pos += 12 * block_count + method_count * method_len
+    if flags & 4:
+        if pos + 4 > len(toc):
+            raise ValueError("short signature block")
+        hash_size = struct.unpack_from("<i", toc, pos)[0]
+        if hash_size < 0:
+            raise ValueError("bad signature size")
+        pos += 4 + 2 * hash_size + 20 * block_count
+    if pos + dir_size > len(toc):
+        raise ValueError("short directory index")
+    mount, paths = _parse_utoc_index(toc[pos:pos + dir_size])
+    pos += dir_size
+    meta_size = 24 if version >= 8 else 33
+    if entry_count and pos + entry_count * meta_size > len(toc):
+        raise ValueError("missing chunk metadata")
+    hash_len = 20 if version >= 8 else 32
+    groups = {}
+    for rel, idx in paths.items():
+        if idx >= entry_count:
+            raise ValueError("bad chunk index")
+        base, dot, ext = rel.rpartition(".")
+        if not dot:
+            continue
+        ext = ext.lower()
+        if ext not in ("uasset", "umap", "ubulk", "uexp", "uptnl"):
+            continue
+        off = pos + idx * meta_size
+        digest = toc[off:off + hash_len].hex()
+        if not digest.strip("0"):
+            raise ValueError("empty chunk hash")
+        groups.setdefault(base, []).append((ext, digest))
+    out = {}
+    for base, items in groups.items():
+        if not any(ext in ("uasset", "umap") for ext, _ in items):
+            continue
+        asset = _utoc_game_path(mount, base)
+        if asset is None:
+            continue
+        items.sort()
+        blob = ";".join("%s:%s" % item for item in items)
+        out[asset] = hashlib.sha1(blob.encode("utf-8")).hexdigest()
+    return out
+
+
+def _container_sig(mod_dir, sid):
+    parts = []
+    for ext in (".utoc", ".ucas"):
+        try:
+            st = os.stat(os.path.join(mod_dir, sid + ext))
+        except OSError:
+            return None
+        parts.append("%d:%d" % (st.st_size, st.st_mtime_ns))
+    return "|".join(parts)
+
+
+def cached_utoc_assets(game_cache, mod_dir, sid):
+    """Return (asset hash map or None, cache_changed)."""
+    sig = _container_sig(mod_dir, sid)
+    if sig is None:
+        return None, False
+    ent = game_cache.get(sid)
+    if (isinstance(ent, dict) and ent.get("sig") == sig
+            and isinstance(ent.get("assets"), dict)):
+        return ent["assets"], False
+    try:
+        assets = utoc_asset_hashes(os.path.join(mod_dir, sid + ".utoc"))
+    except (OSError, ValueError, struct.error):
+        return None, False
+    game_cache[sid] = {"sig": sig, "assets": assets}
+    return assets, True
+
+
 def load_mods(dirpath):
     mods = []
+    acache = load_asset_cache()
+    game_key = os.path.basename(os.path.normpath(dirpath)) or APP_ID
+    game_assets = acache["games"].setdefault(game_key, {})
+    cache_dirty = False
     for sid in sorted((d for d in os.listdir(dirpath) if d.isdigit()), key=int):
-        info = read_info(os.path.join(dirpath, sid))
+        mod_dir = os.path.join(dirpath, sid)
+        info = read_info(mod_dir)
         if info is None:
             continue
-        assets = set()
-        for key in ("modifiedAssets", "createdAssets", "deletedAssets", "assetTree"):
-            assets.update(info.get(key) or [])
+        modified = set(info.get("modifiedAssets") or [])
+        deleted = set(info.get("deletedAssets") or [])
+        referencing = set(info.get("referencingAssets") or [])
+        raw_assets = set()
+        for key in ("modifiedAssets", "createdAssets", "deletedAssets",
+                    "assetTree"):
+            raw_assets.update(info.get(key) or [])
         desc = " ".join((info.get("description") or "").split())
-        edited = set(info.get("modifiedAssets") or [])
-        edited.update(info.get("deletedAssets") or [])
-        edited.update(info.get("referencingAssets") or [])
-        hs = dict(info.get("assetHashes") or {})
-        stems = {}
-        for p in sorted(edited):
-            h = hs.get(p)
-            if h:
-                stems.setdefault(_stem(p), set()).add(h)
+        raw_edited = modified | deleted | referencing
+        raw_hs = dict(info.get("assetHashes") or {})
+        legacy = {"edited": raw_edited,
+                  "assets": raw_assets,
+                  "hashes": raw_hs,
+                  "stems": _stem_map(raw_edited, raw_hs)}
+        utoc_assets, fresh = cached_utoc_assets(game_assets, mod_dir, sid)
+        if fresh:
+            cache_dirty = True
+        if utoc_assets is not None:
+            shipped = set(utoc_assets)
+            deleted_only = deleted - shipped
+            edited = shipped | deleted_only
+            assets = set(edited)
+            hs = dict(utoc_assets)
+            verified = True
+        else:
+            deleted_only = deleted - modified
+            edited = modified | deleted_only
+            assets = raw_assets
+            hs = {}
+            verified = False
         cid = str(info.get("creator") or "").strip()
         author = " ".join(str(info.get("author") or "").split())
         try:
@@ -334,6 +685,10 @@ def load_mods(dirpath):
                 dirpath, sid, "modinfo.json"))))
         except Exception:
             upd = ""
+        try:
+            gv = int(info.get("gameVersion") or 0)
+        except (TypeError, ValueError):
+            gv = 0
         mods.append({"sid": sid,
                      "title": info.get("title") or "(untitled)",
                      "folder": info.get("folderName") or sid,
@@ -342,16 +697,30 @@ def load_mods(dirpath):
                      "creator": author or cid,
                      "active": bool(info.get("active", True)),
                      "edited": edited,
+                     "deleted": deleted_only,
                      "assets": assets,
-                     "stems": stems,
+                     "stems": {},
                      "hashes": hs,
+                     "verified": verified,
+                     "legacy": legacy,
+                     "game_version": gv,
                      "upd": upd})
+    appid = os.path.basename(os.path.normpath(dirpath)) or APP_ID
+    cur_gv = game_log_version() if appid == APP_ID else None
+    if not cur_gv:
+        cur_gv = max((m["game_version"] for m in mods), default=0)
+    for m in mods:
+        m["current_game_version"] = cur_gv
+        m["expired"] = bool(cur_gv and m["game_version"]
+                            and m["game_version"] < cur_gv)
+    if cache_dirty:
+        save_asset_cache(acache)
     apply_cache(load_desc_cache(dirpath), mods)
     return mods
 
 
 def apply_cache(cache, mods):
-    """Fill short descriptions and creator names from the local cache."""
+    """Apply cached Workshop title/description/creator/update metadata."""
     for m in mods:
         short = len(m["desc"].split()) < 10
         ent = cache.get(m["sid"])
@@ -360,7 +729,11 @@ def apply_cache(cache, mods):
         cname = cache.get("by:" + m["cid"]) if m["cid"] else None
         if not cname and isinstance(ent, dict):
             cname = ent.get("creator") or None
-        if short and (ent or {}).get("desc"):
+        if isinstance(ent, dict) and ent.get("title"):
+            m["title"] = ent["title"]
+        if (short and (ent or {}).get("desc")) or (
+                isinstance(ent, dict) and ent.get("updated")
+                and ent.get("desc")):
             m["desc"] = ent["desc"]
         if cname:
             m["creator"] = cname
@@ -378,42 +751,70 @@ def upd_stamp(mod):
 
 
 def fetch_missing(dirpath, mods):
-    """Slow pass (worker thread): top up short descriptions and missing
-    creator names from the Steam Workshop into the cache, deduped per
-    creator id. Returns True if new data arrived."""
+    """Slow pass (worker thread): refresh Workshop descriptions and update
+    stamps in batches (so edited/long descriptions and stale/truncated cache
+    entries are corrected), and top up missing creator names. Returns True if
+    new data arrived."""
     cache = load_desc_cache(dirpath)
     changed = False
-    tried, tries = set(), 0
+    details = api_details_many([m["sid"] for m in mods])
+    tried_cids = set()
     for m in mods:
-        short = len(m["desc"].split()) < 10
-        cid = m["cid"]
-        ent = cache.get(m["sid"])
+        sid = str(m["sid"])
+        ent = cache.get(sid)
         if isinstance(ent, str):
             ent = {"desc": ent}
         ent = dict(ent or {})
+        j = details.get(sid) or {}
+        ptitle = html.unescape(str(j.get("title") or "")).strip() if j else ""
+        if ptitle and ptitle != ent.get("title"):
+            ent["title"] = ptitle
+            changed = True
+        note = clean_bb(str(j.get("description") or "")) if j else ""
+        if note and note != ent.get("desc"):
+            ent["desc"] = note
+            changed = True
+        pup = str(j.get("time_updated") or "")
+        if pup and pup != ent.get("updated"):
+            ent["updated"] = pup
+            changed = True
+        cid = m["cid"]
         name_key = ("by:" + cid) if cid else ""
         cname = cache.get(name_key) if name_key else None
-        if cname is None and isinstance(ent, dict) and ent.get("creator"):
+        if cname is None and ent.get("creator"):
             cname = ent["creator"]
             if name_key:
                 cache[name_key] = cname
                 changed = True
-        need_desc = short and not ent.get("desc")
-        need_name = bool(cid) and cname is None and cid not in tried
-        if (need_desc or need_name) and tries < 60:
-            tries += 1
-            tried.add(cid)
-            note, pname, pup = fetch_desc(m["sid"],
-                                          "" if cname else cid)
-            changed = True
-            if note and not ent.get("desc"):
-                ent["desc"] = note
-            if pname and name_key:
-                cache[name_key] = pname
-            if pup and not ent.get("updated"):
-                ent["updated"] = pup
-            if ent.get("desc") or ent.get("updated"):
-                cache[m["sid"]] = ent
+        need_creator = bool(cid) and cname is None and cid not in tried_cids
+        need_page_desc = not note and not ent.get("desc")
+        if need_creator or need_page_desc:
+            if cid:
+                tried_cids.add(cid)
+            page = fetch_page(sid)
+            if page:
+                if need_creator:
+                    pname = page_creator_name(page, cid)
+                    if pname and name_key:
+                        cache[name_key] = pname
+                        changed = True
+                if need_page_desc:
+                    pdesc = page_desc(page)
+                    if pdesc:
+                        ent["desc"] = pdesc
+                        changed = True
+                if not pup:
+                    epochs = re.findall(r"\b1[67]\d{8}\b", page)
+                    cutoff = int(time.time()) - 3 * 86400
+                    past = [e for e in epochs if int(e) <= cutoff]
+                    pool = past or epochs
+                    if pool:
+                        ent["updated"] = max(pool, key=int)
+                        changed = True
+        if ent.get("desc") or ent.get("title") or ent.get("updated"):
+            if cache.get(sid) != ent:
+                cache[sid] = ent
+                changed = True
     if changed:
         save_desc_cache(dirpath, cache)
     apply_cache(cache, mods)
@@ -424,6 +825,166 @@ def config_path():
     base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or "."
     return os.path.join(base, "Bellwright", "Saved", "Config",
                         "modloadorder.json")
+
+
+def game_log_version():
+    """Current game mod-version from Bellwright's own log line
+    'CurrentGameVersion: N'; None when no log is available."""
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or "."
+    logdir = os.path.join(base, "Bellwright", "Saved", "Logs")
+    try:
+        files = [os.path.join(logdir, name) for name in os.listdir(logdir)
+                 if name.startswith("Bellwright") and name.endswith(".log")]
+    except OSError:
+        return None
+    try:
+        files.sort(key=os.path.getmtime, reverse=True)
+    except OSError:
+        pass
+    pat = re.compile(r"CurrentGameVersion:\s*(\d+)")
+    for path in files[:6]:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        found = pat.findall(text)
+        if found:
+            return int(found[-1])
+    return None
+
+
+def _steamapps_dir(dirpath):
+    p = os.path.abspath(dirpath)
+    for _ in range(5):
+        if os.path.basename(p).lower() == "steamapps":
+            return p
+        parent = os.path.dirname(p)
+        if parent == p:
+            break
+        p = parent
+    return None
+
+
+def find_steam_api_dll(dirpath):
+    """Locate the game's steam_api64.dll via its Steam app manifest."""
+    steamapps = _steamapps_dir(dirpath)
+    if not steamapps:
+        return None
+    appid = os.path.basename(os.path.normpath(dirpath)) or APP_ID
+    instdir = None
+    try:
+        with open(os.path.join(steamapps, "appmanifest_%s.acf" % appid),
+                  encoding="utf-8", errors="replace") as fh:
+            mm = re.search(r'"installdir"\s+"([^"]+)"', fh.read())
+        if mm:
+            instdir = mm.group(1)
+    except OSError:
+        pass
+    common = os.path.join(steamapps, "common")
+    roots = []
+    if instdir:
+        roots.append(os.path.join(common, instdir))
+    if appid == APP_ID:
+        roots.append(os.path.join(common, "Bellwright"))
+    for root in roots:
+        for pat in (
+                os.path.join(root, "Engine", "Binaries", "ThirdParty",
+                             "Steamworks", "*", "Win64", "steam_api64.dll"),
+                os.path.join(root, "steam_api64.dll"),
+                os.path.join(root, "Binaries", "Win64", "steam_api64.dll"),
+                os.path.join(root, "*", "Binaries", "Win64",
+                             "steam_api64.dll")):
+            hits = glob.glob(pat)
+            if hits:
+                return sorted(hits)[-1]
+    return None
+
+
+def steam_unsubscribe(sids, dirpath):
+    """Ask the running Steam client to unsubscribe Workshop ids.
+    Returns (requested_ids, error_message)."""
+    ids = [int(s) for s in sids if str(s).isdigit()]
+    if not ids:
+        return [], "No Workshop mods to unsubscribe."
+    dll_path = find_steam_api_dll(dirpath)
+    if not dll_path:
+        return [], "Could not find steam_api64.dll for this game."
+    appid = os.path.basename(os.path.normpath(dirpath))
+    if not appid.isdigit():
+        appid = APP_ID
+    tmp = tempfile.mkdtemp(prefix="bw_mm_")
+    old_cwd = os.getcwd()
+    env_keys = ("SteamAppId", "SteamGameId")
+    old_env = dict((k, os.environ.get(k)) for k in env_keys)
+    lib = None
+    inited = False
+    try:
+        with open(os.path.join(tmp, "steam_appid.txt"), "w") as fh:
+            fh.write(appid + "\n")
+        for key in env_keys:
+            os.environ[key] = appid
+        os.chdir(tmp)
+        lib = ctypes.CDLL(dll_path)
+        init = getattr(lib, "SteamAPI_InitFlat", None)
+        if init is None:
+            return [], "steam_api64.dll is too old (no SteamAPI_InitFlat)."
+        init.argtypes = [ctypes.c_char_p]
+        init.restype = ctypes.c_int
+        err = ctypes.create_string_buffer(1024)
+        rc = init(err)
+        if rc != 0:
+            msg = err.value.decode("utf-8", "replace").strip()
+            return [], (msg or ("SteamAPI_InitFlat failed (%d); is Steam "
+                                "running?" % rc))
+        inited = True
+        ugc = None
+        for name in ("SteamAPI_SteamUGC_v020", "SteamAPI_SteamUGC_v021",
+                     "SteamAPI_SteamUGC_v019", "SteamAPI_SteamUGC_v022"):
+            fn = getattr(lib, name, None)
+            if fn is not None:
+                fn.restype = ctypes.c_void_p
+                ugc = fn()
+                if ugc:
+                    break
+        if not ugc:
+            return [], "Could not obtain Steam UGC interface."
+        unsub = getattr(lib, "SteamAPI_ISteamUGC_UnsubscribeItem", None)
+        if unsub is None:
+            return [], "steam_api64.dll has no UnsubscribeItem."
+        unsub.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+        unsub.restype = ctypes.c_uint64
+        requested = []
+        for wid in ids:
+            if unsub(ugc, wid):
+                requested.append(wid)
+        run = getattr(lib, "SteamAPI_RunCallbacks", None)
+        if run is not None:
+            run.argtypes = []
+            run.restype = None
+            for _ in range(20):
+                run()
+                time.sleep(0.05)
+        return requested, ""
+    except (OSError, AttributeError) as exc:
+        return [], "Steam API error: %s" % exc
+    finally:
+        if inited and lib is not None:
+            shutdown = getattr(lib, "SteamAPI_Shutdown", None)
+            if shutdown is not None:
+                shutdown.argtypes = []
+                shutdown.restype = None
+                try:
+                    shutdown()
+                except Exception:
+                    pass
+        os.chdir(old_cwd)
+        for key, val in old_env.items():
+            if val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = val
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def load_order(dirpath, mods):
@@ -462,40 +1023,89 @@ def _stem(path):
 
 
 def _stem_map(edited, hashes):
-    """stem -> hashes of edited assets with that stem (non-empty hashes)."""
+    """stem -> {hash: {paths}} for edited assets with non-empty hashes."""
     out = {}
     for p in sorted(edited):
         h = hashes.get(p)
         if h:
-            out.setdefault(_stem(p), set()).add(h)
+            out.setdefault(_stem(p), {}).setdefault(h, set()).add(p)
     return out
 
 
-def conflicts(a, b):
-    """Hard conflict: both mods edit the same game file, so only the one
-    loaded later actually applies to those files. Also counts edited assets
-    that only differ by their name suffix (same blueprint family with the
-    same content hash, e.g. BP_TimeFactor_AurorasGift vs
-    BP_TimeFactor_DayfathersBoon): one override of that setting wins."""
-    if a["edited"] & b["edited"]:
-        return True
-    sa, sb = a.get("stems"), b.get("stems")
-    if sa is None or sb is None:
-        sa = _stem_map(a["edited"], a["hashes"])
-        sb = _stem_map(b["edited"], b["hashes"])
-    for st, hs in sa.items():
-        other = sb.get(st)
-        if other and hs & other:
+def _conflict_view(mod, strict):
+    if strict and isinstance(mod.get("legacy"), dict):
+        return mod["legacy"]
+    return mod
+
+
+def conflicts(a, b, strict=None):
+    """Hard conflict: both mods ship an override for the same asset with
+    different content, so only the one loaded later actually applies; or one
+    mod ships/modifies an asset the other deletes. Two mods deleting the same
+    base asset agree and are compatible. Merely referenced or boilerplate
+    modinfo entries are not conflicts. Without UTOC metadata it falls back
+    to shared modinfo edited paths. Strict mode restores the old rules:
+    every shared edited path counts (including shared deletions), plus the
+    modinfo-hash blueprint-family heuristic."""
+    if strict is None:
+        strict = STRICT_RULES
+    va = _conflict_view(a, strict)
+    vb = _conflict_view(b, strict)
+    if strict:
+        if va["edited"] & vb["edited"]:
             return True
+        sa, sb = va.get("stems"), vb.get("stems")
+        if sa is None or sb is None:
+            sa = _stem_map(va["edited"], va["hashes"])
+            sb = _stem_map(vb["edited"], vb["hashes"])
+        for st, ha in sa.items():
+            hb = sb.get(st)
+            if not hb:
+                continue
+            for h in ha:
+                if hb.get(h):
+                    return True
+        return False
+    del_a = set(va.get("deleted") or ())
+    del_b = set(vb.get("deleted") or ())
+    ship_a = va["edited"] - del_a
+    ship_b = vb["edited"] - del_b
+    if (del_a & ship_b) or (del_b & ship_a):
+        return True
+    verified = a.get("verified") and b.get("verified")
+    for p in ship_a & ship_b:
+        if p in BOILERPLATE_ASSETS:
+            continue
+        if verified:
+            h1 = va["hashes"].get(p)
+            h2 = vb["hashes"].get(p)
+            if h1 and h2 and h1 == h2:
+                continue
+        return True
     return False
 
 
-def shared_paths(a, b):
-    """Shared asset paths with equal hashes or hashes too missing to compare:
-    usually stack fine, shown as a note rather than a conflict."""
+def shared_paths(a, b, strict=None):
+    """Shared shipped asset paths with equal hashes or hashes too missing to
+    compare: usually stack fine, shown as a note rather than a conflict."""
+    if strict is None:
+        strict = STRICT_RULES
+    va = _conflict_view(a, strict)
+    vb = _conflict_view(b, strict)
     out = set()
-    for path in a["assets"] & b["assets"]:
-        h1, h2 = a["hashes"].get(path), b["hashes"].get(path)
+    if strict:
+        for path in va["assets"] & vb["assets"]:
+            h1, h2 = va["hashes"].get(path), vb["hashes"].get(path)
+            if h1 and h2 and h1 != h2:
+                continue
+            out.add(path)
+        return out
+    ship_a = va["edited"] - set(va.get("deleted") or ())
+    ship_b = vb["edited"] - set(vb.get("deleted") or ())
+    for path in ship_a & ship_b:
+        if path in BOILERPLATE_ASSETS:
+            continue
+        h1, h2 = va["hashes"].get(path), vb["hashes"].get(path)
         if h1 and h2 and h1 != h2:
             continue
         out.add(path)
@@ -572,7 +1182,7 @@ def write_active(dirpath, sid, active):
     return True
 
 
-def write_modlist(dirpath, sel, order=None):
+def write_modlist(dirpath, sel, order=None, skip=None):
     appid = os.path.basename(dirpath.rstrip(os.sep)) or APP_ID
     label = game_label(appid, load_games_cache().get(appid, ""))
     for ch in '/\\:*?"<>|':
@@ -589,6 +1199,8 @@ def write_modlist(dirpath, sel, order=None):
         os.replace(list_file, os.path.join(backups,
                                            "modlist-bak%d.txt" % n))
     mods = load_mods(dirpath)
+    if skip:
+        mods = [m for m in mods if m["sid"] not in skip]
     by_id = dict((m["sid"], m) for m in mods)
     seq = [s for s in (order or []) if s in by_id]
     seq += [m["sid"] for m in mods if m["sid"] not in seq]
@@ -692,6 +1304,7 @@ class App:
         self.dirpath = dirpath
         self.sel = {}
         self.mods = []
+        self.pending_unsub = set()
         self.order = []
         root.title("Bellwright inspired Steam Workshop Mod Manager")
         self.root = root
@@ -712,6 +1325,11 @@ class App:
         ent = ttk.Entry(top, textvariable=self.filter_var, width=40)
         ent.pack(side="left", padx=4)
         ent.bind("<KeyRelease>", lambda e: self.refresh_tree())
+        ttk.Label(top, text="Search:").pack(side="left", padx=(6, 0))
+        self.search_var = tk.StringVar()
+        search = ttk.Entry(top, textvariable=self.search_var, width=30)
+        search.pack(side="left", padx=4)
+        search.bind("<KeyRelease>", lambda e: self.refresh_tree())
         ttk.Button(top, text="Reload", command=self.reload).pack(side="left", padx=4)
         ttk.Button(top, text="Select all", command=self.select_all).pack(side="left", padx=4)
         ttk.Button(top, text="Unselect all", command=self.unselect_all).pack(side="left", padx=4)
@@ -799,6 +1417,16 @@ class App:
         bottom.pack(fill="x", padx=6, pady=4)
         ttk.Button(bottom, text="Auto-resolve all", command=self.auto_all).pack(side="left")
         ttk.Button(bottom, text="Best fill groups", command=self.fill_best).pack(side="left", padx=4)
+        self.strict_var = tk.BooleanVar(value=STRICT_RULES)
+        ttk.Checkbutton(bottom, text="Strict Rules",
+                        variable=self.strict_var,
+                        command=self.toggle_strict).pack(side="left", padx=6)
+        self.expired_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bottom, text="Expired Mods",
+                        variable=self.expired_var,
+                        command=self.refresh_tree).pack(side="left", padx=6)
+        ttk.Button(bottom, text="Unsubscribe expired",
+                   command=self.unsubscribe_expired).pack(side="left", padx=4)
         self.status = tk.StringVar(value="Ready")
         ttk.Label(bottom, textvariable=self.status).pack(side="left", padx=6)
 
@@ -826,6 +1454,7 @@ class App:
     def after_bg(self):
         keep = self.tree.selection()
         self.refresh_tree()
+        self.refresh_groups()
         if keep and keep[0] in self.tree.get_children():
             self.tree.selection_set(keep[0])
             self.show_desc()
@@ -867,26 +1496,108 @@ class App:
             self.reload()
 
     def reload(self):
-        self.mods = load_mods(self.dirpath)
+        mods = load_mods(self.dirpath)
+        for sid in list(self.pending_unsub):
+            if not os.path.isdir(os.path.join(self.dirpath, sid)):
+                self.pending_unsub.discard(sid)
+        if self.pending_unsub:
+            mods = [m for m in mods if m["sid"] not in self.pending_unsub]
+        self.mods = mods
         self.order = load_order(self.dirpath, self.mods)
         by_id = dict((m["sid"], m) for m in self.mods)
         self.order = [s for s in self.order if s in by_id]
         self.order += sorted((m["sid"] for m in self.mods
                               if m["sid"] not in self.order), key=int)
         self.sel = dict((m["sid"], m["active"]) for m in self.mods)
-        groups = conflict_groups(self.checked_mods())
         self.refresh_tree()
         self.refresh_groups()
-        on = sum(1 for v in self.sel.values() if v)
-        self.status.set("%d mods, %d on, %d conflict groups"
-                        % (len(self.mods), on, len(groups)))
+        self.refresh_status()
         self.center_split_width(self.root.winfo_width())
+
+    def refresh_status(self):
+        on = sum(1 for v in self.sel.values() if v)
+        expired = sum(1 for m in self.mods if m.get("expired"))
+        self.status.set("%d mods (%d expired), %d on, %d conflict groups"
+                        % (len(self.mods), expired, on,
+                           len(self.visible_groups())))
+
+    def toggle_strict(self):
+        global STRICT_RULES
+        STRICT_RULES = bool(self.strict_var.get())
+        self.g_pick = {}
+        self.refresh_groups()
+        self.refresh_status()
+        if self.tree.selection():
+            self.show_desc()
+        else:
+            groups = self.visible_groups()
+            if groups:
+                self.show_group(groups[0], 1)
+            else:
+                self.desc.delete("1.0", "end")
+
+    def unsubscribe_expired(self):
+        expired = [m for m in self.mods if m.get("expired")]
+        if not expired:
+            messagebox.showinfo("Unsubscribe expired",
+                                "No expired mods to unsubscribe.")
+            return
+        names = [m["title"] for m in expired]
+        listing = "\n".join("  - " + n for n in names[:12])
+        if len(names) > 12:
+            listing += "\n  ... and %d more" % (len(names) - 12)
+        msg = ("Unsubscribe from %d expired mods?\n\n%s\n\n"
+               "This asks the running Steam client to remove these Workshop "
+               "subscriptions. Steam removes the downloaded mod files after "
+               "Bellwright quits. Resubscribe on the Workshop to get them "
+               "back." % (len(expired), listing))
+        if not messagebox.askokcancel("Unsubscribe expired mods", msg):
+            return
+        count, err = steam_unsubscribe([m["sid"] for m in expired],
+                                       self.dirpath)
+        if err:
+            messagebox.showerror("Unsubscribe failed", err)
+            return
+        pending = set(count)
+        self.pending_unsub.update(pending)
+        messagebox.showinfo(
+            "Unsubscribe requested",
+            "Requested unsubscribe for %d expired mods.\n"
+            "Steam removes their files after Bellwright quits."
+            % len(pending))
+        self.reload()
+        if pending:
+            self.status.set(
+                "Unsubscribed %d mods; waiting for Steam to remove files..."
+                % len(pending))
+            self.root.after(1000, self.poll_unsub)
+
+    def poll_unsub(self):
+        """Refresh automatically as Steam deletes unsubscribed mod folders."""
+        if not self.pending_unsub:
+            return
+        before = set(self.pending_unsub)
+        for sid in list(self.pending_unsub):
+            if not os.path.isdir(os.path.join(self.dirpath, sid)):
+                self.pending_unsub.discard(sid)
+        if self.pending_unsub != before:
+            self.reload()
+            left = len(self.pending_unsub)
+            if not left:
+                self.status.set("Steam removed the unsubscribed mod files")
+                return
+            self.status.set("Waiting for Steam to remove %d unsubscribed "
+                            "mod folder(s)..." % left)
+        if self.pending_unsub:
+            self.root.after(1500, self.poll_unsub)
 
     def checked_mods(self):
         return [m for m in self.mods if self.sel.get(m["sid"])]
 
     def refresh_tree(self):
         needle = self.filter_var.get().lower()
+        query = self.search_var.get().lower()
+        expired_only = bool(self.expired_var.get())
         self.tree.delete(*self.tree.get_children())
         by_id = dict((m["sid"], m) for m in self.mods)
         checked = [s for s in self.order
@@ -898,6 +1609,11 @@ class App:
             text = "%s %s %s %s" % (m["title"], m["folder"], m["sid"],
                                     m["creator"])
             if needle and needle not in text.lower():
+                continue
+            if query and query not in m["title"].lower() \
+                    and query not in m["desc"].lower():
+                continue
+            if expired_only and not m.get("expired"):
                 continue
             on, orig = bool(self.sel.get(sid)), bool(m["active"])
             if on == orig:
@@ -1113,6 +1829,10 @@ class App:
         sid = m["sid"]
         self.desc.insert("end", "%s [%s]\n%s\n"
                          % (m["title"], sid, readable(m["desc"])))
+        if m.get("expired"):
+            self.desc.insert(
+                "end", "EXPIRED: mod version %d < game version %d\n"
+                % (m["game_version"], m["current_game_version"]))
         hard = [o["title"] for o in self.mods
                 if o["sid"] != sid and self.sel.get(o["sid"])
                 and conflicts(m, o)]
@@ -1271,7 +1991,8 @@ class App:
             if want != m["active"]:
                 if write_active(self.dirpath, m["sid"], want):
                     changed += 1
-        count = write_modlist(self.dirpath, self.sel, self.order)
+        count = write_modlist(self.dirpath, self.sel, self.order,
+                              self.pending_unsub)
         self.reload()
         self.status.set("Applied %d changes, wrote %d mods to modlist.txt"
                         % (changed, count))

@@ -24,24 +24,62 @@ python bellwright_mm.py [content_dir] [--smoke]
 
 ## What counts as a conflict
 
-Checked against the game's own conflict popups: each mod lists edited assets
-(`modifiedAssets`/`deletedAssets`/`referencingAssets`) and per-asset hashes
-in `modinfo.json`. Only currently enabled mods are compared; disabled ones
-just sit at the end of the load order.
+Normal mode reads each mod's UE IoStore `.utoc` directory index: that lists
+the packages actually shipped (`.uasset`/`.umap`, grouped with their
+`.ubulk`/`.uexp` chunks), not merely referenced or boilerplate entries that
+`modinfo.json` lists. Each shipped asset's content fingerprint comes from the
+UTOC per-chunk metadata hashes, so no hashing of `.ucas` payloads is needed.
+The result is cached in `cache/utoc-assets.json` under the manager script's
+folder (never inside the Steam game directory), invalidated when a mod's
+`.utoc`/`.ucas` size or mtime changes. Only currently enabled mods are
+compared; disabled ones just sit at the end of the load order.
 
-- Same edited asset path in two mods = conflict: whichever loads later wins
-  those files (matching the game's own per-mod conflict list, e.g.
-  `Easier Fast Travel` vs `Group Fast Travel`, `Coin & Craft`, `Easy Village`).
-- Same blueprint family, different suffix but equal content hash also
-  counts (e.g. `BP_TimeFactor_AurorasGift` vs `BP_TimeFactor_DayfathersBoon`
-  from the four Lingering Dawn day-length mods): each ships its own override
-  of the same game setting under a different path, so stacking them is just
-  last-loaded-wins; the game's popup misses this, the manager groups them.
-- Same asset path + equal hashes still conflicts on paper, but both ship the
-  same data, so it stacks fine either way
-  (why `Easier Fast Travel` + `Road Lamps` + statue mods all stay on together).
-- Hash-missing overlaps are treated like equal hashes: shown as an
-  "overlap" note, usually fine; decide yourself with the description pane.
+- Same shipped asset path with a different content hash = hard conflict:
+  whichever mod loads later wins those files (e.g. `Easier Fast Travel` vs
+  `Group Fast Travel`). Same path + identical content hash is a harmless
+  overlap instead.
+- Paths listed only under `referencingAssets` are dependencies, not edits,
+  so they no longer create false conflicts (e.g. `No Gear Research` vs
+  `No Weapons Research`), nor do the modkit boilerplate dev maps
+  `ThirdPersonExampleMap` / `ThirdPersonExampleMap_BuiltData` (not shipped
+  in any `.utoc`).
+- `deletedAssets` count as edits, but two mods deleting the same base asset
+  are compatible (they agree). A hard conflict only occurs when one mod
+  deletes an asset that the other actually ships/modifies.
+- If a mod has no readable UTOC, normal mode falls back to
+  `modifiedAssets` + `deletedAssets` from `modinfo.json` and flags shared
+  paths as conflicts; `assetHashes` is not trusted for normal conflict
+  decisions because it is missing for most assets and reuses the same value
+  across unrelated assets.
+- Tick the `Strict Rules` checkbox at the bottom to restore the old
+  modinfo-based behavior: every shared edited path counts (including
+  `referencingAssets`, boilerplate maps and identical overrides), plus the
+  old `assetHashes`-based blueprint-family heuristic (e.g. the four
+  Lingering Dawn `BP_TimeFactor_*` mods).
+
+## Expired mods
+
+The game's mod loader expires a mod when its `modinfo.json` `gameVersion`
+(the mod's target version, e.g. 5 = April 2026) is lower than the game's
+current version (e.g. 6 = November 2026); the game log reports these as
+`outdated (ModVersion: N, GameVersion: M) - treating as disabled`. The
+manager reads the current version from the newest Bellwright log's
+`CurrentGameVersion: N` line (under
+`%LOCALAPPDATA%\Bellwright\Saved\Logs`), falling back to the highest
+`gameVersion` among loaded mods if no log exists yet. The status line shows
+the expired count, an expired mod's description pane shows an `EXPIRED:`
+line, and the `Expired Mods` checkbox at the bottom (off by default) filters
+the mod list to expired mods only when ticked.
+
+`Unsubscribe expired` (next to that checkbox) asks the running Steam client
+to unsubscribe every expired mod after a confirmation listing them. It calls
+`ISteamUGC::UnsubscribeItem` from the game's `steam_api64.dll` using a
+temporary `steam_appid.txt` outside the game folder; Steam then removes the
+downloaded mod files after Bellwright quits (often a few seconds to minutes).
+Unsubscribed mods are hidden from the manager immediately and a background
+poll reloads the list as Steam deletes their folders, so they disappear
+without pressing Reload. Resubscribe on the Workshop to restore a mod; if
+Steam is not running the manager reports the error.
 
 ## Load order
 
@@ -64,10 +102,15 @@ writes on Apply. The left list shows and edits this order:
   the manager.
 - Mod descriptions are read from each mod's `modinfo.json`; when one is
   empty or shorter than 10 words (usually placeholder text), the text is
-  taken from the item's Steam Workshop page instead. Missing texts and
-  creator names are fetched on a background thread (opening the window
-  never waits for them) and cached in `workshop-desc-cache.json` next to
-  the manager script; offline reloads reuse the cache. Creator names are
+  taken from the item's Steam Workshop page instead. A background thread
+  refreshes the Workshop title, description and update stamp for every mod
+  via batched `GetPublishedFileDetails` calls on each start (so author
+  renames/edits and old truncated/stale cache entries are corrected), fills
+  missing creator names, and caches everything in `workshop-desc-cache.json`
+  next to the manager script; offline reloads reuse the cache. A fresh cached
+  Workshop description replaces the modinfo text even when modinfo's own
+  description is long (stale after a Workshop-only edit). Page fallback handles the
+  nested description div correctly. Creator names are
   looked up once per unique creator id. The list shows the name in its own
   `Author` column; the report shows it as part of `Title (Creator)`. The manager regenerates
   `modlist.txt` itself on Apply (built directly from the `modinfo.json`
@@ -96,7 +139,9 @@ writes on Apply. The left list shows and edits this order:
 
 ## GUI
 
-Left: filterable mod list with columns `On` / `Title` / `Author` /
+Left: filterable mod list (the `Filter` box matches name, folder, Steam ID
+and author; the `Search` box matches mod name and description) with columns
+`On` / `Title` / `Author` /
 `Steam ID` (click row = toggle on/off; the conflict panel refreshes with each
 toggle). Top of the right column: an Authors strip — one row per creator
 (steam id + name) with a checkbox that switches that whole author's mods
@@ -114,8 +159,13 @@ last-updated date and clash count, e.g. `a. Coin & Craft (Sarpendon)
 (2026-11-17) [129]` — the number counts how many peers in the group it hard-
 conflicts with, and rows are sorted by it, greatest offender first (ties
 alphabetical). The date is the cached Workshop activity stamp when known, else
-the time Steam downloaded the mod. Bottom:
-description pane with its own scrollbar (mouse wheel works on it), showing the
+the time Steam downloaded the mod. Bottom: `Strict Rules` checkbox toggles
+between normal relaxed conflict checks and the old strict flag-everything
+rules; conflict groups and the pane refresh immediately when it changes.
+The `Expired Mods` checkbox next to it (off by default) filters the left list
+to expired mods only; `Unsubscribe expired` removes those Workshop
+subscriptions through the running Steam client.
+Below that is the description pane with its own scrollbar (mouse wheel works on it), showing the
 chosen mod's text broken onto sentence lines, with its hard conflicts and
 harmless overlaps listed (unchecked mods are ignored in these lists). The `On` column
 marks each row: `✓` enabled, blank disabled, `✗` enabled at open but now
